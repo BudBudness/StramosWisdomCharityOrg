@@ -1,6 +1,12 @@
 name: Stramos Full-Stack Staging Preflight
 
 on:
+  push:
+    branches: [staging/full-stack-preflight]
+    paths:
+      - "backend/**"
+      - "frontend/**"
+      - ".github/workflows/staging-full-stack-preflight.yml"
   pull_request:
     branches: [main]
     paths:
