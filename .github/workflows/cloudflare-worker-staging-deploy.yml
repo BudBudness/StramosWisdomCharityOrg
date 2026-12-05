@@ -28,6 +28,7 @@ jobs:
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       STAGING_D1_DATABASE_ID: ${{ secrets.STAGING_D1_DATABASE_ID }}
       ADMIN_API_TOKEN: ${{ secrets.STAGING_ADMIN_API_TOKEN }}
+      STAGING_WORKER_URL: ${{ secrets.STAGING_WORKER_URL }}
       CORS_ORIGIN: ${{ inputs.cors_origin }}
     steps:
       - uses: actions/checkout@v4
@@ -44,10 +45,13 @@ jobs:
           test -n "$STAGING_D1_DATABASE_ID" || { echo "Missing staging environment secret STAGING_D1_DATABASE_ID"; exit 2; }
           test "$STAGING_D1_DATABASE_ID" != "00000000-0000-0000-0000-000000000000"
           test -n "$ADMIN_API_TOKEN" || { echo "Missing staging environment secret STAGING_ADMIN_API_TOKEN"; exit 2; }
+          test -n "$STAGING_WORKER_URL" || { echo "Missing staging environment secret STAGING_WORKER_URL"; exit 2; }
           python - <<'PY'
           import os,re
           assert re.fullmatch(r"[0-9a-fA-F-]{36}",os.environ["STAGING_D1_DATABASE_ID"])
           assert re.fullmatch(r"[0-9a-fA-F-]{32}",os.environ["CLOUDFLARE_ACCOUNT_ID"])
+          worker=os.environ["STAGING_WORKER_URL"]
+          assert worker.startswith("https://") and worker.endswith(".workers.dev"), "STAGING_WORKER_URL must be this isolated workers.dev endpoint"
           origin=os.environ["CORS_ORIGIN"]
           assert origin.startswith("https://") and "/" not in origin[8:] and len(origin)<256, "cors_origin must be one HTTPS origin"
           assert len(os.environ["ADMIN_API_TOKEN"]) >= 32, "staging admin token must be at least 32 characters"
@@ -75,7 +79,7 @@ jobs:
       - name: Verify deployed staging API
         run: |
           set -euo pipefail
-          API="https://stramos-wisdom-api-staging.workers.dev"
+          API="$STAGING_WORKER_URL"
           for attempt in $(seq 1 20); do
             code=$(curl --silent --output /tmp/staging-health.json --write-out '%{http_code}' "$API/health" || true)
             if [ "$code" = "200" ]; then break; fi
