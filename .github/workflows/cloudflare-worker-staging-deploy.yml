@@ -1,0 +1,99 @@
+name: Deploy Charity API to Cloudflare Staging
+
+on:
+  workflow_dispatch:
+    inputs:
+      cors_origin:
+        description: Exact HTTPS origin of the staging frontend (no trailing slash)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stramos-cloudflare-staging-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: cloudflare
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      STAGING_D1_DATABASE_ID: ${{ secrets.STAGING_D1_DATABASE_ID }}
+      ADMIN_API_TOKEN: ${{ secrets.STAGING_ADMIN_API_TOKEN }}
+      CORS_ORIGIN: ${{ inputs.cors_origin }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: cloudflare/d1-api-staging
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Validate staging-only configuration
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN" || { echo "Missing staging environment secret CLOUDFLARE_API_TOKEN"; exit 2; }
+          test -n "$CLOUDFLARE_ACCOUNT_ID" || { echo "Missing staging environment secret CLOUDFLARE_ACCOUNT_ID"; exit 2; }
+          test -n "$STAGING_D1_DATABASE_ID" || { echo "Missing staging environment secret STAGING_D1_DATABASE_ID"; exit 2; }
+          test "$STAGING_D1_DATABASE_ID" != "00000000-0000-0000-0000-000000000000"
+          test -n "$ADMIN_API_TOKEN" || { echo "Missing staging environment secret STAGING_ADMIN_API_TOKEN"; exit 2; }
+          python - <<'PY'
+          import os,re
+          assert re.fullmatch(r"[0-9a-fA-F-]{36}",os.environ["STAGING_D1_DATABASE_ID"])
+          assert re.fullmatch(r"[0-9a-fA-F-]{32}",os.environ["CLOUDFLARE_ACCOUNT_ID"])
+          origin=os.environ["CORS_ORIGIN"]
+          assert origin.startswith("https://") and "/" not in origin[8:] and len(origin)<256, "cors_origin must be one HTTPS origin"
+          assert len(os.environ["ADMIN_API_TOKEN"]) >= 32, "staging admin token must be at least 32 characters"
+          print("STAGING_CONFIGURATION=PASS")
+          PY
+      - name: Install Cloudflare toolchain
+        run: npm install --no-audit --no-fund
+      - name: Generate staging-only Wrangler configuration
+        run: |
+          python - <<'PY'
+          import os
+          source=open("wrangler.toml").read()
+          source=source.replace('database_id = "00000000-0000-0000-0000-000000000000"', 'database_id = "'+os.environ["STAGING_D1_DATABASE_ID"]+'"')
+          source=source.replace('CORS_ORIGIN = "http://localhost:3000"', 'CORS_ORIGIN = "'+os.environ["CORS_ORIGIN"]+'"')
+          assert "00000000-0000-0000-0000-000000000000" not in source
+          open("wrangler.staging.toml","w").write(source)
+          print("WRANGLER_STAGING_CONFIG=GENERATED")
+          PY
+      - name: Apply migrations to isolated staging D1
+        run: npx wrangler d1 migrations apply stramos-wisdom-staging --remote --config wrangler.staging.toml
+      - name: Deploy Worker to staging workers.dev
+        run: npx wrangler deploy --config wrangler.staging.toml
+      - name: Set staging-only admin secret
+        run: printf '%s' "$ADMIN_API_TOKEN" | npx wrangler secret put ADMIN_API_TOKEN --config wrangler.staging.toml
+      - name: Verify deployed staging API
+        run: |
+          set -euo pipefail
+          API="https://stramos-wisdom-api-staging.workers.dev"
+          for attempt in $(seq 1 20); do
+            code=$(curl --silent --output /tmp/staging-health.json --write-out '%{http_code}' "$API/health" || true)
+            if [ "$code" = "200" ]; then break; fi
+            sleep 3
+          done
+          test "$code" = "200"
+          python - <<'PY'
+          import json
+          body=json.load(open("/tmp/staging-health.json"))
+          assert body["status"]=="ok",body
+          print("REMOTE_STAGING_HEALTH=PASS")
+          PY
+          curl --silent --show-error --fail "$API/api/programs" >/tmp/staging-programs.json
+          code=$(curl --silent --output /tmp/staging-admin.json --write-out '%{http_code}' "$API/api/volunteers")
+          test "$code" = "401"
+          python - <<'PY'
+          import json
+          assert len(json.load(open("/tmp/staging-programs.json")))>0
+          print("PUBLIC_API=PASS")
+          print("ADMIN_AUTHORIZATION=PASS")
+          PY
