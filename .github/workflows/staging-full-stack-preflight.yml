@@ -1,0 +1,129 @@
+name: Stramos Full-Stack Staging Preflight
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - "frontend/**"
+      - ".github/workflows/staging-full-stack-preflight.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stramos-staging-preflight-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  full-stack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: stramos
+          POSTGRES_PASSWORD: ci_only_password
+          POSTGRES_DB: stramos_staging
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U stramos -d stramos_staging"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: pip install -r requirements.txt
+
+      - name: Run backend unit and API tests
+        working-directory: backend
+        run: pytest -q
+
+      - name: Start API against isolated PostgreSQL
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql+psycopg://stramos:ci_only_password@127.0.0.1:5432/stramos_staging
+          ADMIN_API_TOKEN: ci-only-staging-token
+          CORS_ORIGINS: http://127.0.0.1:3000
+        run: |
+          nohup uvicorn app.main:app --host 127.0.0.1 --port 8000 > /tmp/stramos-api.log 2>&1 &
+          for attempt in $(seq 1 30); do
+            if curl --silent --fail http://127.0.0.1:8000/health > /tmp/stramos-health.json; then
+              break
+            fi
+            sleep 2
+          done
+          python - <<'PY'
+          import json
+          data=json.load(open("/tmp/stramos-health.json"))
+          assert data["status"] == "ok", data
+          print("API_HEALTH=PASS")
+          PY
+
+      - name: Verify PostgreSQL-backed public and protected API flows
+        env:
+          API: http://127.0.0.1:8000
+        run: |
+          set -euo pipefail
+          curl --silent --show-error --fail "$API/api/programs" >/tmp/programs.json
+          curl --silent --show-error --fail -X POST "$API/api/volunteers" \
+            -H 'Content-Type: application/json' \
+            -d '{"full_name":"Staging Synthetic Volunteer","phone":"+256700000001","email":"staging@example.invalid","location":"CI staging","interests":["youth_empowerment"],"message":"Synthetic CI record; no real person"}' >/tmp/volunteer.json
+          curl --silent --show-error --fail -X POST "$API/api/donations/intent" \
+            -H 'Content-Type: application/json' \
+            -d '{"full_name":"Staging Synthetic Donor","phone":"+256700000002","amount_ugx":1000,"campaign":"CI synthetic only","message":"No payment collected"}' >/tmp/donation.json
+          code=$(curl --silent --output /tmp/unauthorized.json --write-out '%{http_code}' "$API/api/volunteers")
+          test "$code" = 401
+          curl --silent --show-error --fail "$API/api/volunteers" -H 'X-Admin-Token: ci-only-staging-token' >/tmp/volunteers.json
+          curl --silent --show-error --fail "$API/api/donations" -H 'X-Admin-Token: ci-only-staging-token' >/tmp/donations.json
+          python - <<'PY'
+          import json
+          for path in ("/tmp/volunteer.json","/tmp/donation.json"):
+              assert json.load(open(path)).get("id"), path
+          assert len(json.load(open("/tmp/volunteers.json"))) == 1
+          assert len(json.load(open("/tmp/donations.json"))) == 1
+          print("POSTGRES_PERSISTENCE=PASS")
+          print("ADMIN_AUTHORIZATION=PASS")
+          print("SYNTHETIC_DATA_ONLY=PASS")
+          PY
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm install --no-audit --no-fund
+
+      - name: Build production frontend
+        working-directory: frontend
+        env:
+          NEXT_PUBLIC_API_BASE_URL: http://127.0.0.1:8000
+        run: npm run build
+
+      - name: Preserve isolated frontend artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stramos-wisdom-staging-frontend-${{ github.sha }}
+          path: |
+            frontend/.next/standalone
+            frontend/.next/static
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Report staging boundary
+        run: |
+          echo "PASS: isolated PostgreSQL integration and frontend build completed"
+          echo "No Cloudflare resources, production databases, or production endpoints were accessed."
