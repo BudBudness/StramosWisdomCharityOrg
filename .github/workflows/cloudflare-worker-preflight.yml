@@ -1,0 +1,96 @@
+name: Cloudflare D1 API Preflight
+
+on:
+  push:
+    branches: [cloudflare/d1-api-staging, feature/donor-financial-accountability]
+    paths:
+      - "cloudflare/**"
+      - ".github/workflows/cloudflare-worker-preflight.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "cloudflare/**"
+      - ".github/workflows/cloudflare-worker-preflight.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stramos-cloudflare-api-preflight-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  d1-worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: cloudflare
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Cloudflare toolchain
+        run: npm install --no-audit --no-fund
+      - name: Type-check Worker
+        run: npx tsc --noEmit
+      - name: Apply D1 migrations locally
+        run: npx wrangler d1 migrations apply stramos-wisdom-staging --local --config wrangler.toml
+      - name: Configure local-only test secret
+        run: printf 'ADMIN_API_TOKEN=ci-only-admin-token\n' > .dev.vars
+      - name: Start local Worker
+        run: |
+          nohup npx wrangler dev --local --ip 127.0.0.1 --port 8787 --config wrangler.toml > /tmp/stramos-worker.log 2>&1 &
+          for attempt in $(seq 1 30); do
+            if curl --silent --fail http://127.0.0.1:8787/health >/tmp/worker-health.json; then
+              break
+            fi
+            sleep 2
+          done
+          python - <<'PY'
+          import json
+          data=json.load(open("/tmp/worker-health.json"))
+          assert data["status"] == "ok", data
+          print("WORKER_HEALTH=PASS")
+          PY
+      - name: Verify D1 API persistence and authorization
+        run: |
+          set -euo pipefail
+          API=http://127.0.0.1:8787
+          curl --silent --show-error --fail "$API/api/programs" >/tmp/worker-programs.json
+          curl --silent --show-error --fail-with-body -X POST "$API/api/volunteers" \
+            -H 'Content-Type: application/json' \
+            -d '{"full_name":"CI Synthetic Volunteer","phone":"+256700000003","interests":["youth_empowerment"],"message":"Synthetic CI data only"}' >/tmp/worker-volunteer.json
+          curl --silent --show-error --fail-with-body -X POST "$API/api/donations/intent" \
+            -H 'Content-Type: application/json' \
+            -d '{"full_name":"CI Synthetic Donor","phone":"+256700000004","amount_ugx":1000,"campaign":"CI only"}' >/tmp/worker-donation.json
+          code=$(curl --silent --output /tmp/worker-unauthorized.json --write-out '%{http_code}' "$API/api/volunteers")
+          test "$code" = 401
+          curl --silent --show-error --fail "$API/api/volunteers" -H 'X-Admin-Token: ci-only-admin-token' >/tmp/worker-volunteers.json
+          curl --silent --show-error --fail "$API/api/donations" -H 'X-Admin-Token: ci-only-admin-token' >/tmp/worker-donations.json
+          code=$(curl --silent --output /tmp/worker-invalid.json --write-out '%{http_code}' -X POST "$API/api/donations/intent" -H 'Content-Type: application/json' -d '{"full_name":"Bad","phone":"1","amount_ugx":-1}')
+          test "$code" = 422
+          python - <<'PY'
+          import json
+          assert json.load(open("/tmp/worker-volunteer.json"))["id"]
+          assert json.load(open("/tmp/worker-donation.json"))["id"]
+          assert len(json.load(open("/tmp/worker-volunteers.json"))) == 1
+          assert len(json.load(open("/tmp/worker-donations.json"))) == 1
+          assert len(json.load(open("/tmp/worker-programs.json")))>0
+          print("D1_PERSISTENCE=PASS")
+          print("ADMIN_AUTHORIZATION=PASS")
+          print("INPUT_VALIDATION=PASS")
+          print("SYNTHETIC_DATA_ONLY=PASS")
+          PY
+      - name: Verify financial accountability APIs
+        run: bash tests/financial-preflight.sh
+      - name: Bundle Worker without remote deployment
+        run: npx wrangler deploy --dry-run --config wrangler.toml
+      - name: Preserve Worker bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: stramos-cloudflare-worker-${{ github.sha }}
+          path: cloudflare/src/index.ts
+          if-no-files-found: error
+          retention-days: 3

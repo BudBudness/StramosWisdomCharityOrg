@@ -1,0 +1,14 @@
+name = "stramos-wisdom-api-staging"
+main = "src/index.ts"
+compatibility_date = "2026-12-05"
+workers_dev = true
+preview_urls = false
+
+[[d1_databases]]
+binding = "DB"
+database_name = "stramos-wisdom-staging"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[vars]
+CORS_ORIGIN = "http://localhost:3000"

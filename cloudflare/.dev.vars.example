@@ -1,0 +1,2 @@
+# Local-only example. Never commit real secrets.
+ADMIN_API_TOKEN=replace-with-local-test-token
