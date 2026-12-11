@@ -1,3 +1,5 @@
+import { handleFinancialRequest } from "./financial";
+
 interface Env {
   DB: D1Database;
   ADMIN_API_TOKEN: string;
@@ -69,7 +71,8 @@ function cors(request: Request, env: Env): Headers {
     "access-control-allow-headers": "Content-Type,X-Admin-Token",
     "vary": "Origin"
   });
-  if (origin && (!env.CORS_ORIGIN || origin === env.CORS_ORIGIN)) {
+  // Fail closed: no wildcard or implicit allow when CORS_ORIGIN is unset.
+  if (origin && env.CORS_ORIGIN && origin === env.CORS_ORIGIN) {
     headers.set("access-control-allow-origin", origin);
   }
   return headers;
@@ -90,7 +93,9 @@ export default {
 
     try {
       let response: Response;
-      if (request.method === "GET" && path === "/health") {
+      if (path.startsWith("/api/admin/financial/")) {
+        response = (await handleFinancialRequest(request, env, path)) ?? json({ detail: "Not found" }, 404);
+      } else if (request.method === "GET" && path === "/health") {
         response = json({ status: "ok", service: "stramos-wisdom-api" });
       } else if (request.method === "GET" && path === "/api/contact") {
         response = json(CONTACTS);
