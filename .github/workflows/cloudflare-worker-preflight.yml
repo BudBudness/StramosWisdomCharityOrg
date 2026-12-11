@@ -83,6 +83,8 @@ jobs:
           print("INPUT_VALIDATION=PASS")
           print("SYNTHETIC_DATA_ONLY=PASS")
           PY
+      - name: Verify financial accountability APIs
+        run: bash tests/financial-preflight.sh
       - name: Bundle Worker without remote deployment
         run: npx wrangler deploy --dry-run --config wrangler.toml
       - name: Preserve Worker bundle
