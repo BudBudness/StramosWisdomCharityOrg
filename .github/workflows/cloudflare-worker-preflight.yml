@@ -2,7 +2,7 @@ name: Cloudflare D1 API Preflight
 
 on:
   push:
-    branches: [cloudflare/d1-api-staging]
+    branches: [cloudflare/d1-api-staging, feature/donor-financial-accountability]
     paths:
       - "cloudflare/**"
       - ".github/workflows/cloudflare-worker-preflight.yml"
